@@ -1,0 +1,14 @@
+.git
+.gitignore
+.codegraph
+*_test.go
+*.test
+*.out
+/tempfile
+/tempfile-data
+Dockerfile
+.dockerignore
+README.md
+.env
+.env.*
+!.env.example
