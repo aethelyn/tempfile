@@ -1,12 +1,10 @@
 package main
 
 import (
-	"bytes"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html/template"
 	"io"
 	"log"
 	"mime"
@@ -30,7 +28,6 @@ type app struct {
 	store           *Store
 	uploadLimiter   *rateLimiter
 	downloadLimiter *rateLimiter
-	indexTmpl       *template.Template
 	started         time.Time
 }
 
@@ -40,14 +37,12 @@ func newApp(cfg config, store *Store) *app {
 		store:           store,
 		uploadLimiter:   newRateLimiter(cfg.UploadPerMin),
 		downloadLimiter: newRateLimiter(cfg.DownloadPerMin),
-		indexTmpl:       template.Must(template.New("index").Parse(indexHTML)),
 		started:         time.Now(),
 	}
 }
 
 func (a *app) routes() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /{$}", a.handleIndex)
 	mux.HandleFunc("POST /upload", a.handleUpload)
 	mux.HandleFunc("GET /f/{id}", a.handleDownload)
 	mux.HandleFunc("GET /f/{id}/{name...}", a.handleDownload)
@@ -55,22 +50,79 @@ func (a *app) routes() http.Handler {
 	return a.logRequests(mux)
 }
 
-// clientIP returns the caller's IP, honouring X-Forwarded-For only when
-// TEMPFILE_TRUST_PROXY is enabled (i.e. when running behind a reverse proxy).
+// peerIP returns the IP of the host that opened the TCP connection, i.e. the
+// direct sender before any X-Forwarded-For header is considered.
+func peerIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	host = strings.Trim(host, "[]")
+	if i := strings.IndexByte(host, '%'); i >= 0 { // strip IPv6 zone
+		host = host[:i]
+	}
+	return host
+}
+
+func (a *app) isTrustedProxyIP(s string) bool {
+	ip := net.ParseIP(strings.TrimSpace(s))
+	if ip == nil {
+		return false
+	}
+	for _, n := range a.cfg.TrustedProxies {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// fromTrustedProxy reports whether this request arrived through a configured
+// proxy/CDN edge (the TCP peer is listed in TEMPFILE_TRUSTED_PROXIES). Only
+// then are X-Forwarded-* headers honoured. A direct connection to the origin
+// (main URL) is always identified by its real peer IP, even if the client
+// sends forged X-Forwarded-* headers.
+func (a *app) fromTrustedProxy(r *http.Request) bool {
+	if !a.cfg.TrustProxy || len(a.cfg.TrustedProxies) == 0 {
+		return false
+	}
+	return a.isTrustedProxyIP(peerIP(r))
+}
+
+// clientIP returns the IP used for rate limiting and logs.
+//
+// Direct connections use the TCP peer IP. Requests coming through a trusted
+// proxy/CDN use the right-most non-proxy hop from X-Forwarded-For, so a client
+// cannot spoof its IP by sending the header straight to the origin.
 func (a *app) clientIP(r *http.Request) string {
-	if a.cfg.TrustProxy {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			first, _, _ := strings.Cut(xff, ",")
-			if ip := strings.TrimSpace(first); ip != "" {
-				return ip
+	peer := peerIP(r)
+	if !a.fromTrustedProxy(r) {
+		return peer
+	}
+	var hops []string
+	for _, v := range r.Header.Values("X-Forwarded-For") {
+		for _, part := range strings.Split(v, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				hops = append(hops, p)
 			}
 		}
 	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
+	for i := len(hops) - 1; i >= 0; i-- {
+		ip := net.ParseIP(hops[i])
+		if ip == nil {
+			continue // ignore garbage entries
+		}
+		if !a.isTrustedProxyIP(ip.String()) {
+			return ip.String()
+		}
 	}
-	return host
+	// No usable X-Forwarded-For or only trusted hops: fall back to the peer.
+	return peer
+}
+
+func firstForwarded(v string) string {
+	first, _, _ := strings.Cut(v, ",")
+	return strings.TrimSpace(first)
 }
 
 func (a *app) filePath(e *Entry) string {
@@ -78,7 +130,8 @@ func (a *app) filePath(e *Entry) string {
 }
 
 // fileURL returns the direct-download link. When TEMPFILE_CDN_URL is set the
-// link points at that public base URL; otherwise it is derived from the request.
+// link points at that public base URL; otherwise it is derived from the request
+// (X-Forwarded-Proto/Host only when the request came via a trusted proxy).
 func (a *app) fileURL(r *http.Request, e *Entry) string {
 	p := a.filePath(e)
 	if a.cfg.CDNURL != "" {
@@ -89,45 +142,54 @@ func (a *app) fileURL(r *http.Request, e *Entry) string {
 		scheme = "https"
 	}
 	host := r.Host
-	if a.cfg.TrustProxy {
-		if proto := r.Header.Get("X-Forwarded-Proto"); proto != "" {
+	if a.fromTrustedProxy(r) {
+		if proto := firstForwarded(r.Header.Get("X-Forwarded-Proto")); proto == "http" || proto == "https" {
 			scheme = proto
 		}
-		if fh := r.Header.Get("X-Forwarded-Host"); fh != "" {
+		if fh := firstForwarded(r.Header.Get("X-Forwarded-Host")); fh != "" {
 			host = fh
 		}
 	}
 	return scheme + "://" + host + p
 }
 
-func (a *app) handleIndex(w http.ResponseWriter, r *http.Request) {
-	ttl := a.cfg.TTL.String()
-	if a.cfg.TTL%time.Hour == 0 && a.cfg.TTL >= time.Hour {
-		ttl = fmt.Sprintf("%d jam", a.cfg.TTL/time.Hour)
-	} else if a.cfg.TTL%time.Minute == 0 && a.cfg.TTL >= time.Minute {
-		ttl = fmt.Sprintf("%d menit", a.cfg.TTL/time.Minute)
+// isCDNHost reports whether host (with optional port) is the hostname of
+// TEMPFILE_CDN_URL.
+func (a *app) isCDNHost(host string) bool {
+	if a.cfg.CDNURL == "" || host == "" {
+		return false
 	}
-	data := struct {
-		TTL         string
-		MaxUpload   string
-		UploadLimit string
-		DownloadLim string
-		RequireKey  bool
-	}{
-		TTL:         ttl,
-		MaxUpload:   humanBytes(a.cfg.MaxUpload),
-		UploadLimit: fmt.Sprintf("%g", a.cfg.UploadPerMin),
-		DownloadLim: fmt.Sprintf("%g", a.cfg.DownloadPerMin),
-		RequireKey:  a.cfg.APIKey != "",
+	u, err := url.Parse(a.cfg.CDNURL)
+	if err != nil {
+		return false
 	}
-	var buf bytes.Buffer
-	if err := a.indexTmpl.Execute(&buf, data); err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
+	h := host
+	if hostOnly, _, err := net.SplitHostPort(host); err == nil {
+		h = hostOnly
 	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	_, _ = w.Write(buf.Bytes())
+	h = strings.Trim(h, "[]")
+	return strings.EqualFold(h, u.Hostname())
+}
+
+// uploadBlockedByProxy reports whether an upload must be rejected because it
+// arrived through a CDN/proxy instead of directly at the origin. It checks:
+//  1. the TCP peer is in the trusted-proxy/CDN list;
+//  2. the request Host is the CDN hostname;
+//  3. (when the peer is a trusted proxy) X-Forwarded-Host is the CDN hostname.
+func (a *app) uploadBlockedByProxy(r *http.Request) bool {
+	if !a.cfg.UploadDirectOnly {
+		return false
+	}
+	if len(a.cfg.TrustedProxies) > 0 && a.isTrustedProxyIP(peerIP(r)) {
+		return true
+	}
+	if a.isCDNHost(r.Host) {
+		return true
+	}
+	if a.fromTrustedProxy(r) && a.isCDNHost(firstForwarded(r.Header.Get("X-Forwarded-Host"))) {
+		return true
+	}
+	return false
 }
 
 type uploadResponse struct {
@@ -170,6 +232,10 @@ func (a *app) handleUpload(w http.ResponseWriter, r *http.Request) {
 	if !a.uploadLimiter.Allow(a.clientIP(r)) {
 		w.Header().Set("Retry-After", "10")
 		writeError(w, http.StatusTooManyRequests, fmt.Sprintf("terlalu banyak upload dari IP ini (maks %g/menit), coba lagi sebentar", a.cfg.UploadPerMin))
+		return
+	}
+	if a.uploadBlockedByProxy(r) {
+		writeError(w, http.StatusForbidden, "upload hanya diterima langsung dari origin, bukan via CDN/proxy")
 		return
 	}
 	if !a.uploadAuthorized(r) {

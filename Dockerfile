@@ -30,8 +30,11 @@ COPY --from=build /out/tempfile /usr/local/bin/tempfile
 # auto-detect of the largest writable disk mountpoint instead.
 COPY --from=build --chown=65532:65532 /out/data /data
 
-ENV TEMPFILE_DIR=/data \
-    TEMPFILE_ADDR=:8080 \
+# Port dipatok di :8080 supaya cocok dengan health check platform (GET /healthz
+# di port 8080), apa pun nilai env PORT yang disuntik platform. Override dengan
+# -e TEMPFILE_ADDR=:port lain kalau perlu.
+ENV TEMPFILE_ADDR=:8080 \
+    TEMPFILE_DIR=/data \
     TEMPFILE_TTL=1h \
     TEMPFILE_CLEANUP_INTERVAL=30s
 

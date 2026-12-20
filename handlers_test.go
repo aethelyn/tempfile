@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -348,23 +349,31 @@ func TestUploadRateLimit(t *testing.T) {
 	}
 }
 
-func TestIndexAndHealth(t *testing.T) {
+func TestRootRemovedAndHealth(t *testing.T) {
 	a := testApp(t, func(c *config) { c.CDNURL = "https://files.example.com"; c.MaxUpload = 5 << 20 })
 	srv := httptest.NewServer(a.routes())
 	defer srv.Close()
 
+	// There is no web UI / homepage anymore: "/" must be a 404.
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		req, _ := http.NewRequest(method, srv.URL+"/", nil)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Errorf("%s /: status = %d, want 404", method, resp.StatusCode)
+		}
+	}
 	resp, err := http.Get(srv.URL + "/")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
-	body := readAll(resp.Body)
-	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "type=\"file\"") {
-		t.Fatalf("index status = %d", resp.StatusCode)
+	if body := readAll(resp.Body); strings.Contains(body, "<html") || strings.Contains(body, "type=\"file\"") {
+		t.Fatal("homepage HTML must not be served at /")
 	}
-	if !strings.Contains(body, "5.0 MiB") || strings.Contains(body, "{{") {
-		t.Fatalf("index template not rendered properly")
-	}
+	resp.Body.Close()
 
 	a.store.Sweep(time.Now())
 	hresp, err := http.Get(srv.URL + "/healthz")
@@ -470,42 +479,178 @@ func TestUploadAPIKey(t *testing.T) {
 	}
 }
 
-func TestIndexShowsAPIKeyFieldOnlyWhenRequired(t *testing.T) {
-	open := testApp(t, nil)
-	srv := httptest.NewServer(open.routes())
-	defer srv.Close()
-	resp, err := http.Get(srv.URL + "/")
+func TestClientIPChecksDirectVsTrustedProxy(t *testing.T) {
+	trusted, err := parseTrustedProxies("10.0.0.0/8, 203.0.113.7")
 	if err != nil {
 		t.Fatal(err)
 	}
-	body := readAll(resp.Body)
-	resp.Body.Close()
-	if strings.Contains(body, "id=\"apikey\"") {
-		t.Error("API key field should not be rendered when TEMPFILE_API_KEY is empty")
+	trustOn := config{TrustProxy: true, TrustedProxies: trusted}
+	cases := []struct {
+		name   string
+		cfg    config
+		remote string
+		xff    string
+		want   string
+	}{
+		{"trust off: direct peer wins", config{}, "198.51.100.10:1234", "203.0.113.9", "198.51.100.10"},
+		{"trust on, no trusted list: direct peer wins", config{TrustProxy: true}, "10.0.0.5:1234", "203.0.113.9", "10.0.0.5"},
+		{"direct client spoofing XFF on main URL", trustOn, "198.51.100.10:1234", "203.0.113.9", "198.51.100.10"},
+		{"via trusted proxy: XFF used", trustOn, "10.0.0.5:1234", "203.0.113.9", "203.0.113.9"},
+		{"via trusted proxy: skips trusted hops", trustOn, "10.0.0.5:1234", "203.0.113.9, 10.1.2.3", "203.0.113.9"},
+		{"via trusted proxy: no XFF falls back to peer", trustOn, "10.0.0.5:1234", "", "10.0.0.5"},
+		{"trusted exact IP", trustOn, "203.0.113.7:443", "198.51.100.20", "198.51.100.20"},
+		{"IPv6 peer", config{TrustProxy: true, TrustedProxies: mustTrusted(t, "::1")}, "[::1]:54321", "2001:db8::1", "2001:db8::1"},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(http.MethodPost, "/upload", nil)
+		req.RemoteAddr = tc.remote
+		if tc.xff != "" {
+			req.Header.Set("X-Forwarded-For", tc.xff)
+		}
+		a := &app{cfg: tc.cfg}
+		if got := a.clientIP(req); got != tc.want {
+			t.Errorf("%s: clientIP = %q, want %q", tc.name, got, tc.want)
+		}
 	}
 
-	locked := testApp(t, func(c *config) { c.APIKey = "k" })
-	srv2 := httptest.NewServer(locked.routes())
-	defer srv2.Close()
-	resp2, err := http.Get(srv2.URL + "/")
+	// Multiple X-Forwarded-For header lines are combined in order.
+	req := httptest.NewRequest(http.MethodPost, "/upload", nil)
+	req.RemoteAddr = "10.0.0.5:1234"
+	req.Header.Add("X-Forwarded-For", "203.0.113.9")
+	req.Header.Add("X-Forwarded-For", "10.2.3.4")
+	if got := (&app{cfg: trustOn}).clientIP(req); got != "203.0.113.9" {
+		t.Errorf("multiple XFF headers: clientIP = %q, want 203.0.113.9", got)
+	}
+}
+
+func mustTrusted(t *testing.T, raw string) []*net.IPNet {
+	t.Helper()
+	nets, err := parseTrustedProxies(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	body2 := readAll(resp2.Body)
-	resp2.Body.Close()
-	if !strings.Contains(body2, "id=\"apikey\"") {
-		t.Error("API key field should be rendered when TEMPFILE_API_KEY is set")
+	return nets
+}
+
+func TestFileURLForwardedOnlyFromTrustedProxy(t *testing.T) {
+	e := &Entry{ID: "abcdefghijkl", Name: "a.txt"}
+	trusted := mustTrusted(t, "10.0.0.0/8")
+
+	newReq := func(remote string) *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "http://origin.example/upload", nil)
+		req.RemoteAddr = remote
+		req.Header.Set("X-Forwarded-Proto", "https")
+		req.Header.Set("X-Forwarded-Host", "cdn.example")
+		return req
 	}
-	if strings.Contains(body2, "k\"><") || strings.Contains(body2, "value=\"k\"") {
-		t.Error("API key value must not be leaked into the page")
+
+	// Direct connection with forged X-Forwarded-* headers: ignored.
+	a := &app{cfg: config{TrustProxy: true, TrustedProxies: trusted}}
+	if got := a.fileURL(newReq("198.51.100.10:1234"), e); got != "http://origin.example/f/abcdefghijkl/a.txt" {
+		t.Errorf("direct spoofed headers: url = %q", got)
+	}
+	// Via trusted proxy: forwarded headers honoured.
+	if got := a.fileURL(newReq("10.0.0.5:1234"), e); got != "https://cdn.example/f/abcdefghijkl/a.txt" {
+		t.Errorf("trusted proxy: url = %q", got)
+	}
+	// Trust proxy on without a trusted-proxy list: forwarded headers ignored.
+	a = &app{cfg: config{TrustProxy: true}}
+	if got := a.fileURL(newReq("10.0.0.5:1234"), e); got != "http://origin.example/f/abcdefghijkl/a.txt" {
+		t.Errorf("no trusted list: url = %q", got)
+	}
+}
+
+func TestParseProxyListAndFetchURLs(t *testing.T) {
+	data := []byte("# komentar\n\n203.0.113.0/24\n198.51.100.7 # IP tunggal\n2001:db8::/32, 10.0.0.0/8\n")
+	nets, err := parseProxyList(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nets) != 4 {
+		t.Fatalf("parseProxyList returned %d entries, want 4: %v", len(nets), nets)
+	}
+	if _, err := parseProxyList([]byte("bukan-ip\n")); err == nil {
+		t.Error("parseProxyList should reject invalid lines")
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/a.txt":
+			io.WriteString(w, "203.0.113.0/24\n192.0.2.0/24\n")
+		case "/dup.txt":
+			io.WriteString(w, "# duplikat\n192.0.2.0/24\n")
+		default:
+			http.Error(w, "not found", http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	got := fetchTrustedProxiesURLs([]string{srv.URL + "/a.txt", srv.URL + "/dup.txt", srv.URL + "/missing.txt"})
+	if len(got) != 2 {
+		t.Fatalf("fetchTrustedProxiesURLs returned %d entries, want 2 (deduped, failed URL skipped): %v", len(got), got)
+	}
+}
+
+func TestUploadDirectOnlyBlocksCDN(t *testing.T) {
+	trusted := mustTrusted(t, "203.0.113.0/24")
+	newTestApp := func(directOnly bool) *app {
+		return testApp(t, func(c *config) {
+			c.CDNURL = "https://cdn.example.com"
+			c.TrustedProxies = trusted
+			c.UploadDirectOnly = directOnly
+		})
+	}
+	doUpload := func(a *app, remote, host string, headers map[string]string) *httptest.ResponseRecorder {
+		t.Helper()
+		body, ct := multipartBody(t, "file", "a.txt", "halo")
+		req := httptest.NewRequest(http.MethodPost, "/upload", body)
+		req.Host = host
+		req.RemoteAddr = remote
+		req.Header.Set("Content-Type", ct)
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		a.routes().ServeHTTP(rec, req)
+		return rec
+	}
+
+	a := newTestApp(true)
+	if rec := doUpload(a, "198.51.100.10:1234", "origin.example", nil); rec.Code != http.StatusCreated {
+		t.Fatalf("direct upload: status = %d, body = %s; want 201", rec.Code, rec.Body.String())
+	}
+	for _, tc := range []struct {
+		name   string
+		remote string
+		host   string
+		header map[string]string
+	}{
+		{"trusted CDN peer", "203.0.113.7:443", "origin.example", nil},
+		{"Host is CDN host", "198.51.100.10:1234", "cdn.example.com:443", nil},
+		{"X-Forwarded-Host is CDN host from trusted peer", "203.0.113.7:443", "origin.example", map[string]string{"X-Forwarded-Host": "cdn.example.com"}},
+	} {
+		rec := doUpload(a, tc.remote, tc.host, tc.header)
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "hanya diterima langsung") {
+			t.Errorf("%s: status = %d, body = %s; want 403 direct-only error", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+	if files, _ := a.store.Stats(); files != 1 {
+		t.Errorf("stored files = %d, want 1 (blocked uploads must not be stored)", files)
+	}
+
+	// With the flag off, uploads via CDN/proxy remain allowed.
+	b := newTestApp(false)
+	if rec := doUpload(b, "203.0.113.7:443", "cdn.example.com", nil); rec.Code != http.StatusCreated {
+		t.Fatalf("flag off, CDN upload: status = %d, body = %s; want 201", rec.Code, rec.Body.String())
 	}
 }
 
 func TestDefaultConfig(t *testing.T) {
 	for _, k := range []string{
-		"TEMPFILE_ADDR", "TEMPFILE_DIR", "TEMPFILE_CDN_URL", "TEMPFILE_BASE_URL", "TEMPFILE_API_KEY",
+		"TEMPFILE_ADDR", "PORT", "TEMPFILE_DIR", "TEMPFILE_CDN_URL", "TEMPFILE_BASE_URL", "TEMPFILE_API_KEY",
 		"TEMPFILE_TTL", "TEMPFILE_CLEANUP_INTERVAL", "TEMPFILE_MAX_UPLOAD",
-		"TEMPFILE_UPLOAD_PER_MIN", "TEMPFILE_DOWNLOAD_PER_MIN", "TEMPFILE_TRUST_PROXY",
+		"TEMPFILE_UPLOAD_PER_MIN", "TEMPFILE_DOWNLOAD_PER_MIN", "TEMPFILE_TRUST_PROXY", "TEMPFILE_TRUSTED_PROXIES",
+		"TEMPFILE_TRUSTED_PROXIES_URLS", "TEMPFILE_UPLOAD_DIRECT_ONLY",
 	} {
 		t.Setenv(k, "")
 	}
@@ -519,7 +664,8 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.TTL != time.Hour {
 		t.Errorf("default TTL = %s, want 1h", cfg.TTL)
 	}
-	if cfg.APIKey != "" || cfg.CDNURL != "" || cfg.TrustProxy {
+	if cfg.APIKey != "" || cfg.CDNURL != "" || cfg.TrustProxy || len(cfg.TrustedProxies) != 0 ||
+		len(cfg.TrustedProxiesURLs) != 0 || cfg.UploadDirectOnly {
 		t.Errorf("unexpected defaults: %+v", cfg)
 	}
 	if cfg.Addr != ":8080" || cfg.UploadPerMin != 10 || cfg.DownloadPerMin != 120 || cfg.CleanupInterval != 30*time.Second {
@@ -535,9 +681,88 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.APIKey != "abc" || cfg.CDNURL != "https://cdn.example.com" {
 		t.Errorf("env not applied: %+v", cfg)
 	}
-	t.Setenv("TEMPFILE_CDN_URL", "bukan-url")
+
+	// Bare host for CDN URL: implied https://.
+	for in, want := range map[string]string{
+		"atempfile.cachefly.net":         "https://atempfile.cachefly.net",
+		"atempfile.cachefly.net/":        "https://atempfile.cachefly.net",
+		" http://cdn.example.com/base/ ": "http://cdn.example.com/base",
+	} {
+		t.Setenv("TEMPFILE_CDN_URL", in)
+		cfg, err = loadConfig()
+		if err != nil {
+			t.Errorf("TEMPFILE_CDN_URL=%q: unexpected error: %v", in, err)
+			continue
+		}
+		if cfg.CDNURL != want {
+			t.Errorf("TEMPFILE_CDN_URL=%q: got %q, want %q", in, cfg.CDNURL, want)
+		}
+	}
+	for _, bad := range []string{"ftp://cdn.example.com", "https://", "https://cdn.example.com/?x=1"} {
+		t.Setenv("TEMPFILE_CDN_URL", bad)
+		if _, err := loadConfig(); err == nil {
+			t.Errorf("TEMPFILE_CDN_URL=%q should fail", bad)
+		}
+	}
+
+	// Env PORT injected by a platform must not move the listener off :8080
+	// (health checks probe 8080); only TEMPFILE_ADDR can change it.
+	t.Setenv("TEMPFILE_CDN_URL", "")
+	t.Setenv("PORT", "3000")
+	cfg, err = loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Addr != ":8080" {
+		t.Errorf("with PORT=3000 and no TEMPFILE_ADDR, Addr = %q, want \":8080\"", cfg.Addr)
+	}
+	t.Setenv("TEMPFILE_ADDR", "127.0.0.1:9000")
+	cfg, err = loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Addr != "127.0.0.1:9000" {
+		t.Errorf("TEMPFILE_ADDR should override default, got %q", cfg.Addr)
+	}
+
+	// TEMPFILE_TRUSTED_PROXIES: comma-separated IPs/CIDRs.
+	t.Setenv("TEMPFILE_TRUST_PROXY", "true")
+	t.Setenv("TEMPFILE_TRUSTED_PROXIES", "127.0.0.1, 10.0.0.0/8, ::1")
+	cfg, err = loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.TrustProxy || len(cfg.TrustedProxies) != 3 || cfg.TrustedProxiesRaw != "127.0.0.1, 10.0.0.0/8, ::1" {
+		t.Errorf("trusted proxies not parsed: %+v", cfg)
+	}
+	for _, bad := range []string{"bukan-ip", "10.0.0.0/33", "fe80::1%eth0"} {
+		t.Setenv("TEMPFILE_TRUSTED_PROXIES", bad)
+		if _, err := loadConfig(); err == nil {
+			t.Errorf("TEMPFILE_TRUSTED_PROXIES=%q should fail", bad)
+		}
+	}
+
+	// TEMPFILE_TRUSTED_PROXIES_URLS + TEMPFILE_UPLOAD_DIRECT_ONLY.
+	t.Setenv("TEMPFILE_TRUSTED_PROXIES", "")
+	t.Setenv("TEMPFILE_TRUSTED_PROXIES_URLS", "https://cachefly.cachefly.net/ips/cdn.txt, http://example.com/ips.txt")
+	t.Setenv("TEMPFILE_UPLOAD_DIRECT_ONLY", "true")
+	cfg, err = loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.TrustedProxiesURLs) != 2 || !cfg.UploadDirectOnly {
+		t.Errorf("proxy URLs / upload direct-only not applied: %+v", cfg)
+	}
+	for _, bad := range []string{"bukan-url", "ftp://example.com/ips.txt", "https://"} {
+		t.Setenv("TEMPFILE_TRUSTED_PROXIES_URLS", bad)
+		if _, err := loadConfig(); err == nil {
+			t.Errorf("TEMPFILE_TRUSTED_PROXIES_URLS=%q should fail", bad)
+		}
+	}
+	t.Setenv("TEMPFILE_TRUSTED_PROXIES_URLS", "")
+	t.Setenv("TEMPFILE_UPLOAD_DIRECT_ONLY", "yes-please")
 	if _, err := loadConfig(); err == nil {
-		t.Error("invalid TEMPFILE_CDN_URL should fail")
+		t.Error("invalid TEMPFILE_UPLOAD_DIRECT_ONLY should fail")
 	}
 }
 

@@ -12,6 +12,12 @@ JSON berisi link download langsung. File otomatis dihapus setelah TTL (default 1
 Download publik (tanpa auth); upload bisa diwajibkan API key (`TEMPFILE_API_KEY`).
 
 - Base URL: `http://localhost:8080` (ganti dengan host server; di dokumen ini disebut `<BASE>`).
+  Port listen default `:8080` (env `PORT` dari platform diabaikan; hanya `TEMPFILE_ADDR` yang
+  mengubahnya). Health check: `GET <BASE>/healthz`.
+- Upload selalu ke origin: `POST <BASE>/upload`. Jika server diset `TEMPFILE_CDN_URL`, hanya
+  **link download** (`url`) yang mengarah ke CDN (`https://<cdn>/f/<id>/<name>`); `path` dan
+  `<BASE>/f/...` tetap di origin. `TEMPFILE_CDN_URL` boleh ditulis tanpa skema
+  (`atempfile.cachefly.net` → otomatis `https://atempfile.cachefly.net`).
 - Protokol: HTTP/1.1. Tanpa cookie, tanpa session, tanpa CSRF. Semua state ada di server.
 - Format error: `{"error":"<pesan>"}` (JSON) untuk semua error di endpoint yang dikenal.
   Pengecualian: path/method yang tidak dikenal dijawab router Go dengan teks biasa
@@ -24,10 +30,10 @@ Download publik (tanpa auth); upload bisa diwajibkan API key (`TEMPFILE_API_KEY`
 | --- | --- | --- | --- | --- |
 | `POST` | `/upload` | opsional (wajib jika `TEMPFILE_API_KEY` diset) | upload satu file | `201` JSON |
 | `GET`/`HEAD` | `/f/{id}` atau `/f/{id}/{name}` | tidak | download langsung (attachment, Range) | `200` / `206` bytes |
-| `GET` | `/` | tidak | halaman HTML upload | `200` HTML |
 | `GET` | `/healthz` | tidak | status & statistik server | `200` JSON |
 
 Method lain pada path yang sama → `405` (teks biasa, ada header `Allow`). Path lain → `404`.
+Tidak ada homepage/web UI: `GET /` → `404` (teks biasa `404 page not found`).
 
 ## 3. `POST /upload`
 
@@ -68,15 +74,18 @@ Nilai bukan integer ≥ 0 → `400`.
 | tidak ada hint | di-stream biasa; `413` begitu byte melewati `max_upload` |
 | raw body (`Content-Length` diketahui) | seperti hint = `Content-Length` |
 
-Hint murni optimisasi (preallocate blok disk + tolak cepat). Tidak wajib. Halaman web
-mengirim `?size=` otomatis.
+Hint murni optimisasi (preallocate blok disk + tolak cepat). Tidak wajib.
 
 ### 3.3 Auth upload
 
 - Jika `TEMPFILE_API_KEY` **tidak diset** (default): upload terbuka.
 - Jika **diset**: key harus sama persis dengan salah satu cara di tabel 3.1. Tidak ada key /
   key salah → `401`. Perbandingan constant-time. Auth dicek setelah rate limit.
-- Download **tidak pernah** butuh API key.
+- Jika `TEMPFILE_UPLOAD_DIRECT_ONLY=true`: request upload yang terdeteksi datang via CDN/proxy
+  ditolak `403` sebelum body dibaca. Deteksinya: IP peer ada di daftar trusted proxies, atau
+  `Host` / `X-Forwarded-Host` sama dengan host `TEMPFILE_CDN_URL`. Upload langsung ke origin
+  (main URL) tetap diizinkan. Dicek setelah rate limit dan sebelum auth.
+- Download **tidak pernah** butuh API key dan tidak terkena aturan direct-only.
 
 ### 3.4 Respons sukses: `201 Created`, `application/json; charset=utf-8`
 
@@ -126,11 +135,9 @@ Aturan pakai untuk agen:
 - ID tidak ada / format salah (bukan 12 `[A-Za-z0-9_-]`) / sudah lewat `expires_at` → `404`.
 - Rate limit download per IP (default 120/menit) → `429` + `Retry-After: 5`.
 
-## 5. `GET /` dan `GET /healthz`
+## 5. `GET /healthz` (dan `GET /`)
 
-`GET /` → HTML upload (drag & drop). Jika `TEMPFILE_API_KEY` diset, HTML memuat input
-`id="apikey"` (type password) dan JS mengirim header `X-API-Key`; nilai key tidak pernah ada
-di HTML. Tidak relevan untuk agen non-browser.
+`GET /` tidak melayani apa pun (tidak ada homepage/web UI) → `404` teks biasa.
 
 `GET /healthz` → `200` JSON. Semua field selalu ada kecuali `disk_*` (hanya jika `statfs` sukses):
 
@@ -174,6 +181,7 @@ Format body: `{"error":"<pesan>"}`. Tabel ini cocok-persiskan dengan output serv
 | `400` | `upload terputus` | body terputus (EOF tak terduga) | ulangi upload dari awal |
 | `401` | `API key wajib untuk upload (kirim header X-API-Key atau Authorization: Bearer)` | key tidak ada padahal server mewajibkan | tambahkan header `X-API-Key` |
 | `401` | `API key salah` | key tidak cocok | perbaiki key; jangan brute-force (kena rate limit) |
+| `403` | `upload hanya diterima langsung dari origin, bukan via CDN/proxy` | `TEMPFILE_UPLOAD_DIRECT_ONLY=true` dan request upload terdeteksi lewat CDN/proxy (peer trusted proxy, atau Host = host CDN) | upload ke domain origin (main URL), jangan lewat host CDN |
 | `404` | `file tidak ditemukan atau sudah kedaluwarsa` | ID salah / sudah lewat TTL | minta link baru; jangan retry |
 | `413` | `file terlalu besar (maks <X>)` mis. `file terlalu besar (maks 25.0 MiB)` | ukuran > `max_upload` (atau hint > batas) | perkecil file / naikkan `TEMPFILE_MAX_UPLOAD`; jangan retry |
 | `429` | `terlalu banyak upload dari IP ini (maks <N>/menit), coba lagi sebentar` | rate limit upload (default 10/menit/IP) | tunggu `Retry-After` detik (header; nilai `10`) lalu retry |
@@ -196,14 +204,22 @@ Catatan: `<N>` diformat dengan `%g` (mis. `10`, `120`, `2`). `<X>` dari ukuran d
 | API key upload | kosong = terbuka | `TEMPFILE_API_KEY` |
 | Prefix link download | dari host request | `TEMPFILE_CDN_URL` |
 | Alamat listen | `:8080` | `TEMPFILE_ADDR` |
+| `X-Forwarded-*` dipakai | tidak (peer TCP langsung) | `TEMPFILE_TRUST_PROXY=true` + `TEMPFILE_TRUSTED_PROXIES=<IP/CIDR>` atau `TEMPFILE_TRUSTED_PROXIES_URLS=<URL feed>` |
+| Upload hanya dari origin | boleh via CDN/proxy | `TEMPFILE_UPLOAD_DIRECT_ONLY=true` |
 
 Invariant yang boleh diandalkan agen:
 1. Upload sukses (`201`) ⇒ file langsung bisa diunduh di `<BASE> + path` sampai `expires_at`.
 2. `expires_at` lewat ⇒ `GET` selalu `404` (walau scanner belum sempat menghapus dari disk).
-3. Rate limit dihitung per IP klien (di belakang proxy: IP dari `X-Forwarded-For` hanya jika
-   server diset `TEMPFILE_TRUST_PROXY=true`; jika tidak, yang dihitung IP proxy).
-4. Rate limit dicek **sebelum** auth dan sebelum body dibaca. `401`, `413` (hint), dan `429`
-   terjadi tanpa mengonsumsi/menyimpan isi file.
+3. Rate limit dihitung per IP klien:
+   - Koneksi **langsung** ke origin (peer tidak ada di `TEMPFILE_TRUSTED_PROXIES`, atau
+     `TEMPFILE_TRUST_PROXY=false`): IP = peer TCP asli; `X-Forwarded-For` palsu dari klien
+     diabaikan.
+   - Koneksi **via proxy/CDN** (peer ada di `TEMPFILE_TRUSTED_PROXIES`): IP diambil dari hop
+     paling kanan `X-Forwarded-For` yang bukan trusted proxy.
+   - `TEMPFILE_TRUST_PROXY=true` tanpa `TEMPFILE_TRUSTED_PROXIES`: semua `X-Forwarded-*` diabaikan.
+4. Rate limit dicek **sebelum** auth, cek direct-only, dan sebelum body dibaca. `401`, `403`,
+   `413` (hint), dan `429` terjadi tanpa mengonsumsi/menyimpan isi file.
+   Jika `TEMPFILE_UPLOAD_DIRECT_ONLY=true`, upload via CDN/proxy selalu `403`.
 5. `201` hanya dikembalikan setelah file lengkap & terverifikasi; tidak pernah ada file parsial
    yang bisa diunduh.
 6. Request dengan `413`/`400` tidak menyisakan file di storage.
@@ -316,6 +332,10 @@ type ErrorResponse = { error: string };
 | Menganggap `url` selalu menunjuk ke `<BASE>` | Jika `TEMPFILE_CDN_URL` diset, `url` ke CDN; `path` selalu lokal |
 | Mengandalkan `413` selalu setelah membaca body | Jika hint `X-File-Size`/`?size=` dikirim dan > batas, server menolak sebelum membaca body |
 | Mengandalkan error router berupa JSON | `404` path tak dikenal / `405` method salah = teks biasa |
+| `POST /upload` ke host CDN | Upload selalu ke origin (`<BASE>/upload`); CDN hanya untuk `GET` link download (`url`). Dengan `TEMPFILE_UPLOAD_DIRECT_ONLY=true`, upload via CDN/proxy dijawab `403` |
+| Menulis `TEMPFILE_CDN_URL` dengan `https://` dianggap wajib | Boleh tanpa skema (`atempfile.cachefly.net`); server otomatis menambah `https://` |
+| Mengharapkan homepage di `GET /` | Tidak ada web UI; `GET /` → `404` teks biasa. Mulai dari `POST <BASE>/upload` |
+| Mengandalkan `X-Forwarded-For` untuk memalsukan IP saat konek langsung ke origin | Diabaikan kecuali peer TCP ada di `TEMPFILE_TRUSTED_PROXIES` (mode via proxy/CDN) |
 
 ## 11. Verifikasi cepat server
 
